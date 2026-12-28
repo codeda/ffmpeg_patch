@@ -53,3 +53,16 @@ dkms.conf
 
 # debug information files
 *.dwo
+
+/build/
+/dist/
+/test/out/
+.DS_Store
+
+# No customer footage in this repo. Only the synthetic clips in test/fixtures
+# may be committed.
+*.mp4
+*.mov
+*.mkv
+*.png
+!/test/fixtures/*

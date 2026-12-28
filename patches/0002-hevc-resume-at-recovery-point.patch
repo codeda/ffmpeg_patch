@@ -1,0 +1,38 @@
+From bd1e7c14345737b631264e154d7df7542d974795 Mon Sep 17 00:00:00 2001
+From: Aleksandr Novikov <anovikov@bridge.localhost>
+Date: Mon, 28 Dec 2026 17:42:23 +0200
+Subject: [PATCH] avcodec/hevc: resume at a recovery point after a lost frame
+
+Streams with gradual decoding refresh may have a single keyframe at the
+start. Once a frame is lost, every later one is refused because its
+reference is missing, and the recovery point SEI was ignored because
+decoding had already started from a keyframe. The picture stayed frozen
+until the end of the stream.
+
+Forget the recovery state when a frame is refused, so that the next
+recovery point SEI starts a new recovery. Streams without this SEI are
+not affected.
+
+This is not in upstream, 8.0 and 9.0 have the same problem.
+
+Co-authored-by: Bridge <agent@bridgedesktop.com>
+Bridge-Chat: #1
+---
+ libavcodec/hevcdec.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/libavcodec/hevcdec.c b/libavcodec/hevcdec.c
+index 488e65e..89dcd2b 100644
+--- a/libavcodec/hevcdec.c
++++ b/libavcodec/hevcdec.c
+@@ -2902,6 +2902,10 @@ static int hevc_frame_start(HEVCContext *s)
+     ret = ff_hevc_frame_rps(s);
+     if (ret < 0) {
+         av_log(s->avctx, AV_LOG_ERROR, "Error constructing the frame RPS.\n");
++        /* All later frames depend on the lost one. Let the next recovery point
++         * SEI restart decoding, there may not be another IRAP frame. */
++        s->recovery_poc = HEVC_RECOVERY_UNSPECIFIED;
++        s->sei.recovery_point.has_recovery_poc = 0;
+         goto fail;
+     }
+ 

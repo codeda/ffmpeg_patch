@@ -1,0 +1,322 @@
+From cf398f6403e7cd09b647606eb6701ff4e9ec3ba8 Mon Sep 17 00:00:00 2001
+From: Aleksandr Novikov <anovikov@bridge.localhost>
+Date: Mon, 28 Dec 2026 17:26:47 +0200
+Subject: [PATCH] avcodec/hevc: drop frames whose references are missing
+
+When a reference picture is missing (packet loss in the recording), the
+decoder used to invent a mid-grey picture and decode on top of it. The
+result is a grey background on which only moving parts are visible, until
+the next keyframe. A transcode then stores that as real picture content.
+
+Refuse such frames instead, so the last good picture stays on screen.
+The old behaviour is available with "-flags +output_corrupt" (or
+"-flags2 +showall") before the input; frames decoded that way are now
+marked AV_FRAME_FLAG_CORRUPT.
+
+Streams which use gradual decoding refresh instead of keyframes are
+recognised by their recovery point SEI, which is now parsed.
+
+Backport to 6.0 of upstream commit
+bc1a3bfd2cbc01ffa386312662af8a014890d861
+("avcodec/hevc: Add support for output_corrupt/showall flags",
+Zhao Zhili <zhilizhao@tencent.com>), in the form it has in 8.0: pictures
+only kept for later frames do not count as missing, and output is held
+back only while a recovery is in progress.
+
+Differences to upstream, needed because of the older decoder:
+- ff_hevc_bump_frame() has to ignore the new CORRUPT flag
+- the recovery point SEI parser is added, 6.0 has none
+- a refused frame is skipped with a warning like in 8.0, 6.0 would
+  return an error to the caller
+- recovery_poc is initialised explicitly
+
+Co-authored-by: Bridge <agent@bridgedesktop.com>
+Bridge-Chat: #1
+---
+ libavcodec/hevc_refs.c | 30 ++++++++++++++++++++++++++++--
+ libavcodec/hevc_sei.c  | 17 +++++++++++++++++
+ libavcodec/hevc_sei.h  |  8 ++++++++
+ libavcodec/hevcdec.c   | 29 +++++++++++++++++++++++++++++
+ libavcodec/hevcdec.h   |  6 ++++++
+ tests/fate/hevc.mak    |  4 ++--
+ 6 files changed, 90 insertions(+), 4 deletions(-)
+
+diff --git a/libavcodec/hevc_refs.c b/libavcodec/hevc_refs.c
+index 811e8fe..c5c63c0 100644
+--- a/libavcodec/hevc_refs.c
++++ b/libavcodec/hevc_refs.c
+@@ -35,6 +35,8 @@ void ff_hevc_unref_frame(HEVCContext *s, HEVCFrame *frame, int flags)
+         return;
+ 
+     frame->flags &= ~flags;
++    if (!(frame->flags & ~HEVC_FRAME_FLAG_CORRUPT))
++        frame->flags = 0;
+     if (!frame->flags) {
+         ff_thread_release_ext_buffer(s->avctx, &frame->tf);
+         ff_thread_release_buffer(s->avctx, frame->frame_grain);
+@@ -138,6 +140,7 @@ int ff_hevc_set_new_ref(HEVCContext *s, AVFrame **frame, int poc)
+ {
+     HEVCFrame *ref;
+     int i;
++    int no_output;
+ 
+     /* check that this POC doesn't already exist */
+     for (i = 0; i < FF_ARRAY_ELEMS(s->DPB); i++) {
+@@ -158,7 +161,11 @@ int ff_hevc_set_new_ref(HEVCContext *s, AVFrame **frame, int poc)
+     *frame = ref->frame;
+     s->ref = ref;
+ 
+-    if (s->sh.pic_output_flag)
++    no_output = !IS_IRAP(s) && (s->poc < s->recovery_poc) &&
++                HEVC_IS_RECOVERING(s) &&
++                !(s->avctx->flags & AV_CODEC_FLAG_OUTPUT_CORRUPT) &&
++                !(s->avctx->flags2 & AV_CODEC_FLAG2_SHOW_ALL);
++    if (s->sh.pic_output_flag && !no_output)
+         ref->flags = HEVC_FRAME_FLAG_OUTPUT | HEVC_FRAME_FLAG_SHORT_REF;
+     else
+         ref->flags = HEVC_FRAME_FLAG_SHORT_REF;
+@@ -222,6 +229,7 @@ int ff_hevc_output_frame(HEVCContext *s, AVFrame *out, int flush)
+ 
+         if (nb_output) {
+             HEVCFrame *frame = &s->DPB[min_idx];
++            int corrupt      = frame->flags & HEVC_FRAME_FLAG_CORRUPT;
+ 
+             ret = av_frame_ref(out, frame->needs_fg ? frame->frame_grain : frame->frame);
+             if (frame->flags & HEVC_FRAME_FLAG_BUMPING)
+@@ -234,6 +242,9 @@ int ff_hevc_output_frame(HEVCContext *s, AVFrame *out, int flush)
+             if (frame->needs_fg && (ret = av_frame_copy_props(out, frame->frame)) < 0)
+                 return ret;
+ 
++            if (corrupt)
++                out->flags |= AV_FRAME_FLAG_CORRUPT;
++
+             if (!(s->avctx->export_side_data & AV_CODEC_EXPORT_DATA_FILM_GRAIN))
+                 av_frame_remove_side_data(out, AV_FRAME_DATA_FILM_GRAIN_PARAMS);
+ 
+@@ -272,7 +283,8 @@ void ff_hevc_bump_frame(HEVCContext *s)
+             if ((frame->flags) &&
+                 frame->sequence == s->seq_output &&
+                 frame->poc != s->poc) {
+-                if (frame->flags == HEVC_FRAME_FLAG_OUTPUT && frame->poc < min_poc) {
++                if ((frame->flags & ~HEVC_FRAME_FLAG_CORRUPT) == HEVC_FRAME_FLAG_OUTPUT &&
++                    frame->poc < min_poc) {
+                     min_poc = frame->poc;
+                 }
+             }
+@@ -447,6 +459,20 @@ static int add_candidate_ref(HEVCContext *s, RefPicList *list,
+     if (ref == s->ref || list->nb_refs >= HEVC_MAX_REFS)
+         return AVERROR_INVALIDDATA;
+ 
++    /* Pictures in the *_FOLL sets are only kept for later frames, the current
++     * one does not need them. */
++    if (!IS_IRAP(s) && list != &s->rps[ST_FOLL] && list != &s->rps[LT_FOLL]) {
++        int ref_corrupt = !ref || (ref->flags & HEVC_FRAME_FLAG_CORRUPT);
++
++        if (ref_corrupt && !HEVC_IS_RECOVERING(s)) {
++            if (!(s->avctx->flags & AV_CODEC_FLAG_OUTPUT_CORRUPT) &&
++                !(s->avctx->flags2 & AV_CODEC_FLAG2_SHOW_ALL))
++                return AVERROR_INVALIDDATA;
++
++            s->ref->flags |= HEVC_FRAME_FLAG_CORRUPT;
++        }
++    }
++
+     if (!ref) {
+         ref = generate_missing_ref(s, poc);
+         if (!ref)
+diff --git a/libavcodec/hevc_sei.c b/libavcodec/hevc_sei.c
+index 3c6bde1..12c1f78 100644
+--- a/libavcodec/hevc_sei.c
++++ b/libavcodec/hevc_sei.c
+@@ -197,6 +197,21 @@ static int decode_nal_sei_timecode(HEVCSEITimeCode *s, GetBitContext *gb)
+     return 0;
+ }
+ 
++static int decode_nal_sei_recovery_point(HEVCSEI *s, GetBitContext *gb)
++{
++    HEVCSEIRecoveryPoint *rec = &s->recovery_point;
++    int recovery_poc_cnt = get_se_golomb(gb);
++
++    if (recovery_poc_cnt > INT16_MAX || recovery_poc_cnt < INT16_MIN)
++        return AVERROR_INVALIDDATA;
++    rec->recovery_poc_cnt = recovery_poc_cnt;
++    rec->exact_match_flag = get_bits1(gb);
++    rec->broken_link_flag = get_bits1(gb);
++    rec->has_recovery_poc = 1;
++
++    return 0;
++}
++
+ static int decode_nal_sei_prefix(GetBitContext *gb, GetByteContext *gbyte,
+                                  void *logctx, HEVCSEI *s,
+                                  const HEVCParamSets *ps, int type)
+@@ -210,6 +225,8 @@ static int decode_nal_sei_prefix(GetBitContext *gb, GetByteContext *gbyte,
+         return decode_nal_sei_mastering_display_info(&s->mastering_display, gbyte);
+     case SEI_TYPE_CONTENT_LIGHT_LEVEL_INFO:
+         return decode_nal_sei_content_light_info(&s->content_light, gbyte);
++    case SEI_TYPE_RECOVERY_POINT:
++        return decode_nal_sei_recovery_point(s, gb);
+     case SEI_TYPE_ACTIVE_PARAMETER_SETS:
+         return decode_nal_sei_active_parameter_sets(s, gb, logctx);
+     case SEI_TYPE_TIME_CODE:
+diff --git a/libavcodec/hevc_sei.h b/libavcodec/hevc_sei.h
+index 4189f5e..ea3ff22 100644
+--- a/libavcodec/hevc_sei.h
++++ b/libavcodec/hevc_sei.h
+@@ -92,6 +92,13 @@ typedef struct HEVCSEITimeCode {
+     int32_t  time_offset_value[3];
+ } HEVCSEITimeCode;
+ 
++typedef struct HEVCSEIRecoveryPoint {
++    int16_t recovery_poc_cnt;
++    uint8_t exact_match_flag;
++    uint8_t broken_link_flag;
++    uint8_t has_recovery_poc;
++} HEVCSEIRecoveryPoint;
++
+ typedef struct HEVCSEI {
+     H2645SEI common;
+     HEVCSEIPictureHash picture_hash;
+@@ -100,6 +107,7 @@ typedef struct HEVCSEI {
+     HEVCSEIContentLight content_light;
+     int active_seq_parameter_set_id;
+     HEVCSEITimeCode timecode;
++    HEVCSEIRecoveryPoint recovery_point;
+ } HEVCSEI;
+ 
+ struct HEVCParamSets;
+diff --git a/libavcodec/hevcdec.c b/libavcodec/hevcdec.c
+index 567e8d8..488e65e 100644
+--- a/libavcodec/hevcdec.c
++++ b/libavcodec/hevcdec.c
+@@ -2881,6 +2881,17 @@ static int hevc_frame_start(HEVCContext *s)
+ 
+     s->no_rasl_output_flag = IS_IDR(s) || IS_BLA(s) || (s->nal_unit_type == HEVC_NAL_CRA_NUT && s->last_eos);
+ 
++    if (IS_IRAP(s))
++        s->recovery_poc = HEVC_RECOVERY_END;
++
++    if (s->recovery_poc != HEVC_RECOVERY_END &&
++        s->sei.recovery_point.has_recovery_poc) {
++        if (s->recovery_poc == HEVC_RECOVERY_UNSPECIFIED)
++            s->recovery_poc = s->poc + s->sei.recovery_point.recovery_poc_cnt;
++        else if (s->poc >= s->recovery_poc)
++            s->recovery_poc = HEVC_RECOVERY_END;
++    }
++
+     if (s->ps.pps->tiles_enabled_flag)
+         lc->end_of_tiles_x = s->ps.pps->column_width[0] << s->ps.sps->log2_ctb_size;
+ 
+@@ -3074,6 +3085,12 @@ static int decode_nal_unit(HEVCContext *s, const H2645NAL *nal)
+ 
+             s->overlap ++;
+             ret = hevc_frame_start(s);
++            if (ret == AVERROR_INVALIDDATA &&
++                !(s->avctx->err_recognition & AV_EF_EXPLODE)) {
++                av_log(s->avctx, AV_LOG_WARNING,
++                       "Skipping invalid undecodable NALU: %d\n", s->nal_unit_type);
++                return 0;
++            }
+             if (ret < 0)
+                 return ret;
+         } else if (!s->ref) {
+@@ -3147,6 +3164,12 @@ fail:
+     return 0;
+ }
+ 
++static void decode_reset_recovery_point(HEVCContext *s)
++{
++    s->recovery_poc = HEVC_RECOVERY_UNSPECIFIED;
++    s->sei.recovery_point.has_recovery_poc = 0;
++}
++
+ static int decode_nal_units(HEVCContext *s, const uint8_t *buf, int length)
+ {
+     int i, ret = 0;
+@@ -3156,6 +3179,8 @@ static int decode_nal_units(HEVCContext *s, const uint8_t *buf, int length)
+     s->last_eos = s->eos;
+     s->eos = 0;
+     s->overlap = 0;
++    if (s->last_eos)
++        decode_reset_recovery_point(s);
+ 
+     /* split the input packet into NAL units, so we know the upper bound on the
+      * number of slices in the frame */
+@@ -3172,6 +3197,7 @@ static int decode_nal_units(HEVCContext *s, const uint8_t *buf, int length)
+             s->pkt.nals[i].type == HEVC_NAL_EOS_NUT) {
+             if (eos_at_start) {
+                 s->last_eos = 1;
++                decode_reset_recovery_point(s);
+             } else {
+                 s->eos = 1;
+             }
+@@ -3531,6 +3557,7 @@ static av_cold int hevc_init_context(AVCodecContext *avctx)
+ 
+     s->dovi_ctx.logctx = avctx;
+     s->eos = 0;
++    decode_reset_recovery_point(s);
+ 
+     ff_hevc_reset_sei(&s->sei);
+ 
+@@ -3623,6 +3650,8 @@ static int hevc_update_thread_context(AVCodecContext *dst,
+     s->sei.common.alternative_transfer = s0->sei.common.alternative_transfer;
+     s->sei.mastering_display    = s0->sei.mastering_display;
+     s->sei.content_light        = s0->sei.content_light;
++    s->sei.recovery_point       = s0->sei.recovery_point;
++    s->recovery_poc             = s0->recovery_poc;
+ 
+     ret = export_stream_params_from_sei(s);
+     if (ret < 0)
+diff --git a/libavcodec/hevcdec.h b/libavcodec/hevcdec.h
+index 9d3f4ad..73ba2b9 100644
+--- a/libavcodec/hevcdec.h
++++ b/libavcodec/hevcdec.h
+@@ -77,6 +77,10 @@
+                    (s)->nal_unit_type == HEVC_NAL_BLA_N_LP)
+ #define IS_IRAP(s) ((s)->nal_unit_type >= 16 && (s)->nal_unit_type <= 23)
+ 
++#define HEVC_RECOVERY_UNSPECIFIED INT_MAX
++#define HEVC_RECOVERY_END INT_MIN
++#define HEVC_IS_RECOVERING(s) ((s)->recovery_poc != HEVC_RECOVERY_UNSPECIFIED && (s)->recovery_poc != HEVC_RECOVERY_END)
++
+ enum RPSType {
+     ST_CURR_BEF = 0,
+     ST_CURR_AFT,
+@@ -394,6 +398,7 @@ typedef struct DBParams {
+ #define HEVC_FRAME_FLAG_SHORT_REF (1 << 1)
+ #define HEVC_FRAME_FLAG_LONG_REF  (1 << 2)
+ #define HEVC_FRAME_FLAG_BUMPING   (1 << 3)
++#define HEVC_FRAME_FLAG_CORRUPT   (1 << 4)
+ 
+ #define HEVC_SEQUENCE_COUNTER_MASK 0xff
+ #define HEVC_SEQUENCE_COUNTER_INVALID (HEVC_SEQUENCE_COUNTER_MASK + 1)
+@@ -530,6 +535,7 @@ typedef struct HEVCContext {
+     int slice_idx; ///< number of the slice being currently decoded
+     int eos;       ///< current packet contains an EOS/EOB NAL
+     int last_eos;  ///< last packet contains an EOS/EOB NAL
++    int recovery_poc;
+     int max_ra;
+     int bs_width;
+     int bs_height;
+diff --git a/tests/fate/hevc.mak b/tests/fate/hevc.mak
+index 20c2e5b..690444c 100644
+--- a/tests/fate/hevc.mak
++++ b/tests/fate/hevc.mak
+@@ -200,7 +200,7 @@ $(HEVC_TESTS_444_8BIT): SCALE_OPTS := -pix_fmt yuv444p
+ $(HEVC_TESTS_10BIT): SCALE_OPTS := -pix_fmt yuv420p10le -vf scale
+ $(HEVC_TESTS_422_10BIT) $(HEVC_TESTS_422_10BIN): SCALE_OPTS := -pix_fmt yuv422p10le -vf scale
+ $(HEVC_TESTS_444_12BIT): SCALE_OPTS := -pix_fmt yuv444p12le -vf scale
+-fate-hevc-conformance-%: CMD = framecrc -flags unaligned -i $(TARGET_SAMPLES)/hevc-conformance/$(subst fate-hevc-conformance-,,$(@)).bit $(SCALE_OPTS)
++fate-hevc-conformance-%: CMD = framecrc -flags unaligned+output_corrupt -i $(TARGET_SAMPLES)/hevc-conformance/$(subst fate-hevc-conformance-,,$(@)).bit $(SCALE_OPTS)
+ $(HEVC_TESTS_422_10BIN): CMD = framecrc -flags unaligned -i $(TARGET_SAMPLES)/hevc-conformance/$(subst fate-hevc-conformance-,,$(@)).bin $(SCALE_OPTS)
+ 
+ FATE_HEVC-$(call FRAMECRC, HEVC, HEVC, HEVC_PARSER) += $(HEVC_TESTS_8BIT) $(HEVC_TESTS_444_8BIT)
+@@ -237,7 +237,7 @@ FATE_HEVC_FFPROBE-$(call DEMDEC, HEVC, HEVC) += fate-hevc-paired-fields
+ fate-hevc-monochrome-crop: CMD = probeframes -show_entries frame=width,height:stream=width,height $(TARGET_SAMPLES)/hevc/hevc-monochrome.hevc
+ FATE_HEVC_FFPROBE-$(call PARSERDEMDEC, HEVC, HEVC, HEVC) += fate-hevc-monochrome-crop
+ 
+-fate-hevc-afd-tc-sei: CMD = run ffprobe$(PROGSSUF)$(EXESUF) -bitexact -show_entries frame_side_data_list -select_streams v $(TARGET_SAMPLES)/mpegts/loewe.ts
++fate-hevc-afd-tc-sei: CMD = run ffprobe$(PROGSSUF)$(EXESUF) -bitexact -flags output_corrupt -show_entries frame_side_data_list -select_streams v $(TARGET_SAMPLES)/mpegts/loewe.ts
+ FATE_HEVC_FFPROBE-$(call PARSERDEMDEC, HEVC, HEVC, HEVC) += fate-hevc-afd-tc-sei
+ 
+ fate-hevc-hdr10-plus-metadata: CMD = probeframes -show_entries frame=side_data_list $(TARGET_SAMPLES)/hevc/hdr10_plus_h265_sample.hevc
